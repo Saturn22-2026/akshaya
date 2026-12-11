@@ -1,0 +1,315 @@
+"""Akshaya Coin: a local layer-1 chain. 8,888,888 coins, 4 per block, 12 seconds apart."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65
+
+from bitcoin0.block import parse_block
+from bitcoin0.chain import Chain, ChainParams, supply_subsidy
+from bitcoin0.crypto import base58check, base58check_decode, sha256
+from bitcoin0.script import p2pkh_script
+from bitcoin0.tx import COIN
+from bitcoin0.wallet import Key
+
+_UI_FORBIDDEN = 0x1
+_SIGN_CONTEXT = b"Akshaya-ML-DSA-65"
+
+TOTAL = 8_888_888 * COIN
+REWARD = 4 * COIN
+RESERVE = 800_000 * COIN
+MINED_CAP = TOTAL - RESERVE
+FIRST_WALLET = "1GEmppXwPCgnywdqKYGSbq9TyVXVaxVWEY"
+SPACING = 12
+DATA = Path(__file__).resolve().parent / "akshaya-data"
+
+
+def first_wallet_script() -> bytes:
+    payload = base58check_decode(FIRST_WALLET)
+    if payload[:1] != b"\x00" or len(payload) != 21:
+        raise ValueError("first wallet is not a pay-to-pubkey-hash address")
+    return p2pkh_script(payload[1:])
+
+
+def params() -> ChainParams:
+    return ChainParams(
+        0x207FFFFF,
+        initial_subsidy=REWARD,
+        max_supply=TOTAL,
+        era_percent=10,
+        target_spacing=SPACING,
+        min_spacing=SPACING,
+        reserve_amount=RESERVE,
+        reserve_script=first_wallet_script(),
+    )
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _protect(secret: bytes) -> bytes:
+    """Bind the secret to this Windows user. A copied file does not decrypt elsewhere."""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    held = ctypes.create_string_buffer(secret)
+    incoming = _Blob(len(secret), ctypes.cast(held, ctypes.POINTER(ctypes.c_char)))
+    outgoing = _Blob()
+    if not crypt32.CryptProtectData(
+        ctypes.byref(incoming), None, None, None, None, _UI_FORBIDDEN, ctypes.byref(outgoing)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(outgoing.pbData, outgoing.cbData)
+    finally:
+        kernel32.LocalFree(outgoing.pbData)
+
+
+def _unprotect(blob: bytes) -> bytes:
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    held = ctypes.create_string_buffer(blob)
+    incoming = _Blob(len(blob), ctypes.cast(held, ctypes.POINTER(ctypes.c_char)))
+    outgoing = _Blob()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(incoming), None, None, None, None, _UI_FORBIDDEN, ctypes.byref(outgoing)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(outgoing.pbData, outgoing.cbData)
+    finally:
+        kernel32.LocalFree(outgoing.pbData)
+
+
+def _lock_directory(directory: Path) -> None:
+    user = os.environ.get("USERNAME")
+    if os.name != "nt" or not user:
+        return
+    subprocess.run(
+        ["icacls", str(directory), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+        check=False,
+        capture_output=True,
+    )
+
+
+def _load_key(directory: Path) -> Key:
+    sealed = directory / "wallet.bin"
+    plain = directory / "wallet.key"
+    if sealed.exists():
+        secret = _unprotect(sealed.read_bytes())
+    elif plain.exists():
+        secret = bytes.fromhex(plain.read_text().strip())
+        sealed.write_bytes(_protect(secret))
+        plain.write_bytes(os.urandom(max(plain.stat().st_size, 1)))
+        plain.unlink()
+    else:
+        key = Key.generate()
+        sealed.write_bytes(_protect(key.secret.to_bytes(32, "big")))
+        return key
+    if len(secret) != 32:
+        raise ValueError("wallet secret has the wrong length")
+    return Key(int.from_bytes(secret, "big"))
+
+
+def _signature_path(block_path: Path) -> Path:
+    return block_path.with_suffix(".sig")
+
+
+def _load_dilithium(directory: Path) -> tuple[bytes, bytes, bool]:
+    """Return the ML-DSA-65 public key, secret key, and whether the key is new."""
+    public_path = directory / "dilithium.pub"
+    secret_path = directory / "dilithium.sk"
+    if public_path.exists() and secret_path.exists():
+        public_key = public_path.read_bytes()
+        secret_key = _unprotect(secret_path.read_bytes())
+        check = b"akshaya-key-check"
+        signature = ML_DSA_65.sign(secret_key, check, ctx=_SIGN_CONTEXT, deterministic=True)
+        if not ML_DSA_65.verify(public_key, check, signature, ctx=_SIGN_CONTEXT):
+            raise RuntimeError("Dilithium public key does not match the sealed signing key")
+        return public_key, secret_key, False
+    if public_path.exists() or secret_path.exists():
+        raise RuntimeError("Dilithium key files are incomplete")
+    public_key, secret_key = ML_DSA_65.keygen()
+    secret_path.write_bytes(_protect(secret_key))
+    public_path.write_bytes(public_key)
+    return public_key, secret_key, True
+
+
+def _sign_file(block_path: Path, secret_key: bytes) -> None:
+    signature = ML_DSA_65.sign(
+        secret_key, block_path.read_bytes(), ctx=_SIGN_CONTEXT, deterministic=True
+    )
+    _signature_path(block_path).write_bytes(signature)
+
+
+def _verify_file(block_path: Path, public_key: bytes) -> None:
+    signature_path = _signature_path(block_path)
+    if not signature_path.exists():
+        raise RuntimeError(f"{block_path.name} has no ML-DSA-65 signature")
+    if not ML_DSA_65.verify(
+        public_key, block_path.read_bytes(), signature_path.read_bytes(), ctx=_SIGN_CONTEXT
+    ):
+        raise RuntimeError(f"{block_path.name} failed ML-DSA-65 verification")
+
+
+def load_chain(directory: Path) -> tuple[Chain, Key, bytes]:
+    directory.mkdir(exist_ok=True)
+    _lock_directory(directory)
+    key = _load_key(directory)
+    public_key, secret_key, created = _load_dilithium(directory)
+    chain = Chain(params())
+    for path in sorted(directory.glob("*.blk")):
+        if created and not _signature_path(path).exists():
+            _sign_file(path, secret_key)
+        _verify_file(path, public_key)
+        chain.add(parse_block(path.read_bytes()))
+    return chain, key, secret_key
+
+
+def save_block(directory: Path, chain: Chain, block_hash: bytes) -> None:
+    stored = chain.blocks[block_hash]
+    (directory / f"{stored.height:08d}.blk").write_bytes(stored.block.serialize())
+
+
+def mine_one(chain: Chain, key: Key, directory: Path, secret_key: bytes) -> None:
+    parent = chain.tip
+    if parent is None:
+        when = int(time.time())
+    else:
+        slot = chain.blocks[parent].block.timestamp + SPACING
+        delay = slot - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        when = max(int(time.time()), slot)
+    issued = chain.issued_through(chain.tip)
+    pay_script = key.p2pkh_script()
+    if issued >= MINED_CAP and chain.block_subsidy(chain.height + 1, issued) > 0:
+        pay_script = first_wallet_script()
+    block = chain.mine_to(pay_script, timestamp=when, now=when)
+    save_block(directory, chain, block.hash())
+    _sign_file(directory / f"{chain.blocks[block.hash()].height:08d}.blk", secret_key)
+
+
+def coins(amount: int) -> str:
+    return f"{amount // COIN}.{amount % COIN:08d}"
+
+
+def schedule() -> list[tuple[int, int, int, int, int]]:
+    """Mine until 8,088,888, then one block pays the remaining 800,000 to the first wallet."""
+    era_size = TOTAL // 10
+    rows = []
+    for era in range(10):
+        start = era * era_size
+        if start >= MINED_CAP:
+            break
+        end = min(TOTAL if era == 9 else start + era_size, MINED_CAP)
+        full = REWARD >> era
+        span = end - start
+        remainder = span % full if full else span
+        blocks = span // full if full else 1
+        if remainder:
+            blocks += 1
+        rows.append((era, start, end, full, blocks))
+    rows.append((10, MINED_CAP, TOTAL, RESERVE, 1))
+    return rows
+
+
+def print_schedule() -> None:
+    print("Akshaya Coin supply")
+    print(f"  total {coins(TOTAL)}  reward {coins(REWARD)}  spacing {SPACING}s  halving every 10%")
+    print("  era  from            to              full reward   blocks")
+    for era, start, end, full, blocks in schedule():
+        print(f"  {era:<3}  {coins(start):<14}  {coins(end):<14}  {coins(full):<12}  {blocks}")
+
+
+def _payee(script: bytes) -> str:
+    if len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac":
+        return base58check(b"\x00" + script[3:23])
+    return script.hex()
+
+
+def verify(directory: Path) -> Chain:
+    """Check the public files. The spending key and the signing key are not read."""
+    public_path = directory / "dilithium.pub"
+    if not public_path.exists():
+        raise RuntimeError("dilithium.pub is missing, so a second computer cannot check the signatures")
+    public_key = public_path.read_bytes()
+    chain = Chain(params())
+    paths = sorted(directory.glob("*.blk"))
+    for path in paths:
+        _verify_file(path, public_key)
+        chain.add(parse_block(path.read_bytes()))
+    issued = chain.issued_through(chain.tip)
+    if issued > TOTAL:
+        raise RuntimeError("issued supply is above 8,888,888")
+    payee = ""
+    genesis = ""
+    if chain.tip is not None:
+        first = chain.blocks[chain._path(chain.tip)[0]].block
+        payee = _payee(first.transactions[0].outputs[0].script_pubkey)
+        genesis = first.hash_hex()
+    fingerprint = sha256(public_key).hex()
+    lines = [
+        "Akshaya Coin public record",
+        f"total {coins(TOTAL)}",
+        f"initial reward {coins(REWARD)}",
+        f"mined cap {coins(MINED_CAP)}",
+        f"then {coins(RESERVE)} to {FIRST_WALLET}",
+        "halving after every 10% of supply",
+        f"block spacing {SPACING} seconds",
+        f"signature ML-DSA-65",
+        f"signer {fingerprint}",
+        f"genesis {genesis or 'none'}",
+        f"miner {payee or 'none'}",
+        f"height {chain.height}",
+        f"issued {coins(issued)}",
+        f"next reward {coins(chain.block_subsidy(chain.height + 1, issued))}",
+        "Check: copy the .blk files, the .sig files, and dilithium.pub, then run python akshaya.py verify.",
+        "The spending key and dilithium.sk are not part of the check.",
+    ]
+    text = "\n".join(lines) + "\n"
+    if directory.exists():
+        (directory / "PUBLIC.txt").write_text(text, encoding="utf-8")
+    print(text, end="")
+    return chain
+
+
+def report(chain: Chain, key: Key) -> None:
+    issued = chain.issued_through(chain.tip)
+    spendable, immature = chain.balance(key.p2pkh_script())
+    print("Akshaya Coin")
+    print(f"  address      {key.address()}")
+    print(f"  height       {chain.height}")
+    print(f"  block reward {chain.block_subsidy(chain.height + 1, issued) / COIN:.8f}")
+    print(f"  issued       {issued / COIN:.8f} / {TOTAL / COIN:.0f}")
+    print(f"  spendable    {spendable / COIN:.8f}")
+    print(f"  immature     {immature / COIN:.8f}")
+    print("  Halving happens after every 888,888.8 coins. Blocks are 12 seconds apart.")
+    print("  Each block is signed with ML-DSA-65 (Dilithium3). The signing key is sealed to this Windows user.")
+    print("  This chain is local to this machine. It is not Bitcoin.")
+
+
+def main() -> None:
+    command = sys.argv[1] if len(sys.argv) > 1 else "verify"
+    if command == "verify":
+        verify(DATA)
+    elif command == "schedule":
+        print_schedule()
+    elif command == "mine":
+        chain, key, secret_key = load_chain(DATA)
+        mine_one(chain, key, DATA, secret_key)
+        verify(DATA)
+        report(chain, key)
+    else:
+        raise SystemExit("commands: verify, schedule, mine")
+
+
+if __name__ == "__main__":
+    main()
