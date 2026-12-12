@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#F4F0E6</color>
+    <color name="muted">#C8C0B0</color>
+    <color name="paper">#1C1915</color>
+    <color name="panel">#2A261F</color>
+    <color name="gold">#E0B15A</color>
+    <color name="gold_dark">#8C6A2F</color>
+</resources>

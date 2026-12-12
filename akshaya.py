@@ -89,29 +89,47 @@ def _unprotect(blob: bytes) -> bytes:
 
 
 def _lock_directory(directory: Path) -> None:
-    user = os.environ.get("USERNAME")
-    if os.name != "nt" or not user:
+    if os.name == "nt":
+        user = os.environ.get("USERNAME")
+        if not user:
+            return
+        subprocess.run(
+            ["icacls", str(directory), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+            check=False,
+            capture_output=True,
+        )
         return
-    subprocess.run(
-        ["icacls", str(directory), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
-        check=False,
-        capture_output=True,
-    )
+    os.chmod(directory, 0o700)
+
+
+def _read_sealed(path: Path) -> bytes:
+    data = path.read_bytes()
+    if os.name == "nt":
+        return _unprotect(data)
+    return data
+
+
+def _write_sealed(path: Path, secret: bytes) -> None:
+    if os.name == "nt":
+        path.write_bytes(_protect(secret))
+    else:
+        path.write_bytes(secret)
+        os.chmod(path, 0o600)
 
 
 def _load_key(directory: Path) -> Key:
     sealed = directory / "wallet.bin"
     plain = directory / "wallet.key"
     if sealed.exists():
-        secret = _unprotect(sealed.read_bytes())
+        secret = _read_sealed(sealed)
     elif plain.exists():
         secret = bytes.fromhex(plain.read_text().strip())
-        sealed.write_bytes(_protect(secret))
+        _write_sealed(sealed, secret)
         plain.write_bytes(os.urandom(max(plain.stat().st_size, 1)))
         plain.unlink()
     else:
         key = Key.generate()
-        sealed.write_bytes(_protect(key.secret.to_bytes(32, "big")))
+        _write_sealed(sealed, key.secret.to_bytes(32, "big"))
         return key
     if len(secret) != 32:
         raise ValueError("wallet secret has the wrong length")
@@ -128,7 +146,7 @@ def _load_dilithium(directory: Path) -> tuple[bytes, bytes, bool]:
     secret_path = directory / "dilithium.sk"
     if public_path.exists() and secret_path.exists():
         public_key = public_path.read_bytes()
-        secret_key = _unprotect(secret_path.read_bytes())
+        secret_key = _read_sealed(secret_path)
         check = b"akshaya-key-check"
         signature = ML_DSA_65.sign(secret_key, check, ctx=_SIGN_CONTEXT, deterministic=True)
         if not ML_DSA_65.verify(public_key, check, signature, ctx=_SIGN_CONTEXT):
@@ -137,7 +155,7 @@ def _load_dilithium(directory: Path) -> tuple[bytes, bytes, bool]:
     if public_path.exists() or secret_path.exists():
         raise RuntimeError("Dilithium key files are incomplete")
     public_key, secret_key = ML_DSA_65.keygen()
-    secret_path.write_bytes(_protect(secret_key))
+    _write_sealed(secret_path, secret_key)
     public_path.write_bytes(public_key)
     return public_key, secret_key, True
 
@@ -292,7 +310,11 @@ def report(chain: Chain, key: Key) -> None:
     print(f"  spendable    {spendable / COIN:.8f}")
     print(f"  immature     {immature / COIN:.8f}")
     print("  Halving happens after every 888,888.8 coins. Blocks are 12 seconds apart.")
-    print("  Each block is signed with ML-DSA-65 (Dilithium3). The signing key is sealed to this Windows user.")
+    if os.name == "nt":
+        seal = "The signing key is sealed to this Windows user."
+    else:
+        seal = "The signing key stays in this app's private files."
+    print(f"  Each block is signed with ML-DSA-65 (Dilithium3). {seal}")
     print("  This chain is local to this machine. It is not Bitcoin.")
 
 

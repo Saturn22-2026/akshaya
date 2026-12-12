@@ -15,3 +15,32 @@ python akshaya.py mine
 Copy the `.blk` files, the `.sig` files, and `dilithium.pub`, then run `verify`. The spending key and `dilithium.sk` are not part of that check.
 
 Install the signature library with `python -m pip install -r requirements.txt`.
+
+The same program runs on Windows and Android. Chain rules, ML-DSA-65 signatures, and the public `verify` command are the same on both. A Windows wallet file is sealed to that Windows user and cannot be copied onto a phone. An Android wallet stays inside the app's private files.
+
+On Windows:
+
+```powershell
+python akshaya.py verify
+```
+
+On Android, download the app and open the file. It is built for arm64 phones. Android asks you to allow installation of this file.
+
+https://github.com/Saturn22-2026/akshaya/releases/download/v1.0.0/Akshaya.apk
+
+The app checks the published record, shows the supply schedule, and can mine a separate chain whose keys stay in the app's private files. You can also build it with JDK 17:
+
+```powershell
+$env:JAVA_HOME = "C:\Users\Navesh\.jdks\jbr-17.0.14"
+android\gradlew.bat assembleDebug
+```
+
+The installable file is `android\app\build\outputs\apk\debug\app-debug.apk`.
+
+Termux can still run the same Python files:
+
+```bash
+pkg install python
+python -m pip install -r requirements.txt
+python akshaya.py verify
+```

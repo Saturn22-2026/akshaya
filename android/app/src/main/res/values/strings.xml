@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Akshaya Coin</string>
+    <string name="intro">A local chain you can check yourself. It is not Bitcoin, and it has no public network.</string>
+    <string name="check">Check published record</string>
+    <string name="schedule">Supply schedule</string>
+    <string name="mine">Mine on this phone</string>
+    <string name="working">Working…</string>
+    <string name="ready">Ready</string>
+</resources>
